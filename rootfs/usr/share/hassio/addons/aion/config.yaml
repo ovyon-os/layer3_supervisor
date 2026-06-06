@@ -1,0 +1,29 @@
+name: "Aion Voice Assistant"
+version: "1.0.0"
+slug: "aion"
+description: "OVYON Aion — local AI voice assistant for smart home control"
+arch:
+  - aarch64
+  - amd64
+startup: "application"
+boot: "auto"
+host_network: true
+host_dbus: true
+privileged:
+  - SYS_RESOURCE
+audio: true
+devices:
+  - "/dev/snd:/dev/snd:rwm"
+  - "/dev/ttyAMA0:/dev/ttyAMA0:rwm"
+options:
+  language: "fr"
+  wake_word: "ovyon"
+  log_level: "info"
+schema:
+  language: "str"
+  wake_word: "str"
+  log_level: "list(info|debug)"
+ports:
+  9876/tcp: 9876
+ports_description:
+  9876/tcp: "Aion REST API (Core bridge)"

@@ -1,0 +1,12 @@
+﻿{
+    "local": {
+        "name": "Local apps",
+        "url": "https://ovyon.io/ovyon",
+        "maintainer": "you"
+    },
+    "core": {
+        "name": "Official apps",
+        "url": "https://ovyon.io/addons",
+        "maintainer": "OVYON OS"
+    }
+}

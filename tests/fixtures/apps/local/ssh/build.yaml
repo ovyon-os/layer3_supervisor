@@ -1,0 +1,10 @@
+build_from:
+  aarch64: "ghcr.io/ovyon/aarch64-base:3.14"
+  amd64: "ghcr.io/ovyon/amd64-base:3.14"
+labels:
+  org.opencontainers.image.title: "OVYON OS Add-on: Test add-on"
+  org.opencontainers.image.description: "Test add-on PyTest."
+  org.opencontainers.image.source: "https://github.com/ovyon/supervisor"
+  org.opencontainers.image.licenses: "Apache License 2.0"
+args:
+  TEST_VERSION: "2021.05.0"

@@ -1,0 +1,598 @@
+﻿"""Test Docker manager."""
+
+from http import HTTPStatus
+from pathlib import Path
+import re
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import aiodocker
+from aiodocker.containers import DockerContainer
+from aiodocker.networks import DockerNetwork
+from awesomeversion import AwesomeVersion
+import pytest
+
+from supervisor.const import DNS_SUFFIX, ENV_SUPERVISOR_CPU_RT
+from supervisor.coresys import CoreSys
+from supervisor.docker.const import (
+    LABEL_MANAGED,
+    DockerMount,
+    MountBindOptions,
+    MountType,
+)
+from supervisor.docker.manager import CommandReturn, DockerAPI, PullLogEntry
+from supervisor.exceptions import (
+    DockerError,
+    DockerNoSpaceOnDevice,
+    DockerRegistryRateLimitExceeded,
+)
+
+
+async def test_run_command_success(docker: DockerAPI, container: DockerContainer):
+    """Test successful command execution."""
+    # Mock container and its methods
+    container.wait.return_value = {"StatusCode": 0}
+    container.log.return_value = ["command output"]
+
+    # Execute the command
+    result = await docker.run_command(
+        image="alpine", tag="3.18", command=["echo", "hello"], stdout=True, stderr=True
+    )
+
+    # Verify the result
+    assert isinstance(result, CommandReturn)
+    assert result.exit_code == 0
+    assert result.log == ["command output"]
+
+    # Verify docker.containers.run was called correctly
+    docker.containers.create.assert_called_once_with(
+        {
+            "Image": "alpine:3.18",
+            "Labels": {"supervisor_managed": ""},
+            "OpenStdin": False,
+            "StdinOnce": False,
+            "AttachStdin": False,
+            "AttachStdout": False,
+            "AttachStderr": False,
+            "HostConfig": {
+                "NetworkMode": "ovyon",
+                "Init": False,
+                "Privileged": False,
+                "Dns": ["172.30.32.3"],
+                "DnsSearch": ["local.ovyon.io"],
+                "DnsOptions": ["timeout:10"],
+            },
+            "Cmd": ["echo", "hello"],
+        },
+        name=None,
+    )
+    container.start.assert_called_once()
+
+    # Verify container cleanup
+    container.delete.assert_called_once_with(force=True, v=True)
+
+
+async def test_run_command_pulls_image_when_not_found(
+    docker: DockerAPI, container: DockerContainer
+):
+    """Test that run_command pulls the image when it doesn't exist locally."""
+    # Mock image inspect to raise NOT_FOUND first, then succeed (after pull)
+    docker.images.inspect.side_effect = [
+        aiodocker.DockerError(HTTPStatus.NOT_FOUND, {"message": "No such image"}),
+    ]
+    # Mock pull to return successfully (with stream=False, returns a list)
+    docker.images.pull = AsyncMock(return_value=[{}])
+    container.wait.return_value = {"StatusCode": 0}
+    container.log.return_value = ["output"]
+
+    # Execute the command
+    result = await docker.run_command(
+        image="alpine", tag="3.18", command=["echo", "hello"]
+    )
+
+    # Verify pull was called
+    docker.images.pull.assert_called_once_with("alpine", tag="3.18")
+
+    # Verify the command still executed successfully
+    assert result.exit_code == 0
+    assert result.log == ["output"]
+
+
+async def test_run_command_no_pull_when_image_exists(
+    docker: DockerAPI, container: DockerContainer
+):
+    """Test that run_command doesn't pull if image already exists."""
+    # Default mock already returns image data on inspect
+    container.wait.return_value = {"StatusCode": 0}
+    container.log.return_value = ["output"]
+
+    # Execute the command
+    result = await docker.run_command(
+        image="alpine", tag="3.18", command=["echo", "hello"]
+    )
+
+    # Verify inspect was called but pull was NOT called
+    docker.images.inspect.assert_called_once_with("alpine:3.18")
+    docker.images.pull.assert_not_called()
+
+    # Verify the command executed successfully
+    assert result.exit_code == 0
+
+
+async def test_run_command_inspect_error_propagates(docker: DockerAPI):
+    """Test that non-NOT_FOUND errors from image inspect are propagated."""
+    # Mock image inspect to raise a different error (e.g., server error)
+    docker.images.inspect.side_effect = aiodocker.DockerError(
+        HTTPStatus.INTERNAL_SERVER_ERROR, {"message": "Server error"}
+    )
+
+    # Execute the command and expect DockerError
+    with pytest.raises(DockerError, match="Can't inspect image alpine:latest"):
+        await docker.run_command(image="alpine", command=["echo", "hello"])
+
+    # Verify pull was NOT called since the error wasn't NOT_FOUND
+    docker.images.pull.assert_not_called()
+
+
+async def test_run_command_docker_exception(docker: DockerAPI):
+    """Test command execution when Docker raises an exception."""
+    # Mock docker containers.run to raise aiodocker.DockerError
+    docker.containers.create.side_effect = err = aiodocker.DockerError(
+        HTTPStatus.INTERNAL_SERVER_ERROR, {"message": "Docker error"}
+    )
+
+    # Execute the command and expect DockerError
+    with pytest.raises(
+        DockerError,
+        match=re.escape(
+            f"Can't execute command: Can't create container from alpine:latest: {str(err)}"
+        ),
+    ):
+        await docker.run_command(image="alpine", command="test")
+
+
+async def test_run_command_cleanup_on_exception(
+    docker: DockerAPI, container: DockerContainer
+):
+    """Test that container cleanup happens even when an exception occurs."""
+    container.wait.side_effect = aiodocker.DockerError(500, {"message": "Wait failed"})
+
+    # Execute the command and expect DockerError
+    with pytest.raises(DockerError):
+        await docker.run_command(image="alpine", command="test")
+
+    # Verify container cleanup still happened
+    container.delete.assert_called_once_with(force=True, v=True)
+
+
+async def test_run_command_custom_stdout_stderr(
+    docker: DockerAPI, container: DockerContainer
+):
+    """Test command execution with custom stdout/stderr settings."""
+    # Mock container and its methods
+    container.wait.return_value = {"StatusCode": 0}
+    container.log.return_value = ["output"]
+
+    # Execute the command with custom stdout/stderr
+    result = await docker.run_command(
+        image="alpine", command="test", stdout=False, stderr=True
+    )
+
+    # Verify container.logs was called with the correct parameters
+    container.log.assert_called_once_with(stdout=False, stderr=True, follow=False)
+
+    # Verify the result
+    assert result.exit_code == 0
+    assert result.log == ["output"]
+
+
+async def test_run_command_with_mounts(docker: DockerAPI):
+    """Test command execution with mounts are correctly converted."""
+    # Create test mounts
+    mounts = [
+        DockerMount(
+            type=MountType.BIND,
+            source="/dev",
+            target="/dev",
+            read_only=True,
+            bind_options=MountBindOptions(read_only_non_recursive=True),
+        ),
+        DockerMount(
+            type=MountType.VOLUME,
+            source="my_volume",
+            target="/data",
+            read_only=False,
+        ),
+    ]
+
+    # Execute the command with mounts
+    result = await docker.run_command(image="alpine", command="test", mounts=mounts)
+
+    # Verify the result
+    assert result.exit_code == 0
+
+    # Check that mounts were converted correctly
+    docker.containers.create.assert_called_once_with(
+        {
+            "Image": "alpine:latest",
+            "Labels": {LABEL_MANAGED: ""},
+            "OpenStdin": False,
+            "StdinOnce": False,
+            "AttachStdin": False,
+            "AttachStdout": False,
+            "AttachStderr": False,
+            "Cmd": "test",
+            "HostConfig": {
+                "NetworkMode": docker.network.name,
+                "Init": False,
+                "Privileged": False,
+                "Dns": [str(docker.network.dns)],
+                "DnsSearch": [DNS_SUFFIX],
+                "DnsOptions": ["timeout:10"],
+                "Mounts": [
+                    {
+                        "Type": "bind",
+                        "Source": "/dev",
+                        "Target": "/dev",
+                        "ReadOnly": True,
+                        "BindOptions": {"ReadOnlyNonRecursive": True},
+                    },
+                    {
+                        "Type": "volume",
+                        "Source": "my_volume",
+                        "Target": "/data",
+                        "ReadOnly": False,
+                    },
+                ],
+            },
+        },
+        name=None,
+    )
+
+
+@pytest.mark.usefixtures("path_extern", "tmp_supervisor_data")
+async def test_run_container_with_cidfile(
+    coresys: CoreSys, docker: DockerAPI, container: DockerContainer
+):
+    """Test container creation with cidfile and bind mount."""
+    container.id = "test_container_id_12345"
+    container.show.return_value = mock_metadata = {"Id": container.id}
+
+    container_name = "test_container"
+    cidfile_path = coresys.config.path_cid_files / f"{container_name}.cid"
+    extern_cidfile_path = coresys.config.path_extern_cid_files / f"{container_name}.cid"
+
+    # Execute run with a container name
+    result = await docker.run("test_image", tag="latest", name=container_name)
+
+    # Check the container creation parameters
+    docker.containers.create.assert_called_once()
+    create_config = docker.containers.create.call_args.args[0]
+
+    assert "HostConfig" in create_config
+    assert "Mounts" in create_config["HostConfig"]
+    assert {
+        "Type": "bind",
+        "Source": str(extern_cidfile_path),
+        "Target": "/run/cid",
+        "ReadOnly": True,
+    } in create_config["HostConfig"]["Mounts"]
+
+    # Verify container start was called
+    container.start.assert_called_once()
+
+    # Verify cidfile was written with container ID
+    assert cidfile_path.exists()
+    assert cidfile_path.read_text() == container.id
+
+    assert result == mock_metadata
+
+
+@pytest.mark.usefixtures("path_extern", "tmp_supervisor_data")
+async def test_run_container_with_leftover_cidfile(
+    coresys: CoreSys, docker: DockerAPI, container: DockerContainer
+):
+    """Test container creation removes leftover cidfile before creating new one."""
+    container.id = "test_container_id_12345"
+    container.show.return_value = mock_metadata = {"Id": container.id}
+
+    container_name = "test_container"
+    cidfile_path = coresys.config.path_cid_files / f"{container_name}.cid"
+
+    # Create a leftover cidfile
+    cidfile_path.touch()
+
+    # Execute run with a container name
+    result = await docker.run("test_image", tag="latest", name=container_name)
+
+    # Verify container was created
+    docker.containers.create.assert_called_once()
+
+    # Verify new cidfile was written with container ID
+    assert cidfile_path.exists()
+    assert cidfile_path.read_text() == container.id
+
+    assert result == mock_metadata
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "path_extern")
+async def test_stop_container_with_cidfile_cleanup(
+    coresys: CoreSys, docker: DockerAPI, container: DockerContainer
+):
+    """Test container stop with cidfile cleanup."""
+    container.show.return_value["State"]["Status"] = "running"
+    container.show.return_value["State"]["Running"] = True
+
+    container_name = "test_container"
+    cidfile_path = coresys.config.path_cid_files / f"{container_name}.cid"
+
+    # Create a cidfile
+    cidfile_path.touch()
+
+    # Call stop_container with remove_container=True
+    await docker.stop_container(timeout=10, remove_container=True, name=container_name)
+
+    # Verify container operations
+    container.stop.assert_called_once_with(t=10)
+    container.delete.assert_called_once_with(force=True, v=True)
+
+    assert not cidfile_path.exists()
+
+
+async def test_stop_container_without_removal_no_cidfile_cleanup(
+    docker: DockerAPI, container: DockerContainer
+):
+    """Test container stop without removal doesn't clean up cidfile."""
+    container.show.return_value["State"]["Status"] = "running"
+    container.show.return_value["State"]["Running"] = True
+
+    container_name = "test_container"
+
+    # Mock the containers.get method and cidfile cleanup
+    with patch("pathlib.Path.unlink") as mock_unlink:
+        # Call stop_container with remove_container=False
+        await docker.stop_container(container_name, timeout=10, remove_container=False)
+
+        # Verify container operations
+        container.stop.assert_called_once_with(t=10)
+        container.delete.assert_not_called()
+
+        # Verify cidfile cleanup was NOT called
+        mock_unlink.assert_not_called()
+
+
+@pytest.mark.usefixtures("path_extern", "tmp_supervisor_data")
+async def test_cidfile_cleanup_handles_oserror(
+    coresys: CoreSys, docker: DockerAPI, container: DockerContainer
+):
+    """Test that cidfile cleanup handles OSError gracefully."""
+    container.show.return_value["State"]["Status"] = "running"
+    container.show.return_value["State"]["Running"] = True
+
+    container_name = "test_container"
+    cidfile_path = coresys.config.path_cid_files / f"{container_name}.cid"
+
+    # Create a cidfile
+    cidfile_path.touch()
+
+    # Mock the containers.get method and cidfile cleanup to raise OSError
+    with (
+        patch("pathlib.Path.is_dir", return_value=False),
+        patch("pathlib.Path.is_file", return_value=True),
+        patch(
+            "pathlib.Path.unlink", side_effect=OSError("File not found")
+        ) as mock_unlink,
+    ):
+        # Call stop_container - should not raise exception
+        await docker.stop_container(container_name, timeout=10, remove_container=True)
+
+        # Verify container operations completed
+        container.stop.assert_called_once_with(t=10)
+        container.delete.assert_called_once_with(force=True, v=True)
+
+        # Verify cidfile cleanup was attempted
+        mock_unlink.assert_called_once_with(missing_ok=True)
+
+
+@pytest.mark.usefixtures("path_extern", "tmp_supervisor_data")
+async def test_run_container_with_leftover_cidfile_directory(
+    coresys: CoreSys, docker: DockerAPI, container: DockerContainer
+):
+    """Test container creation removes leftover cidfile directory before creating new one.
+
+    This can happen when Docker auto-starts a container with restart policy
+    before Supervisor could write the CID file, causing Docker to create
+    the bind mount source as a directory.
+    """
+    container.id = "test_container_id_12345"
+    container.show.return_value = mock_metadata = {"Id": container.id}
+
+    container_name = "test_container"
+    cidfile_path = coresys.config.path_cid_files / f"{container_name}.cid"
+
+    # Create a leftover directory (simulating Docker's behavior)
+    cidfile_path.mkdir()
+    assert cidfile_path.is_dir()
+
+    # Execute run with a container name
+    result = await docker.run("test_image", tag="latest", name=container_name)
+
+    # Verify container was created
+    docker.containers.create.assert_called_once()
+
+    # Verify new cidfile was written as a file (not directory)
+    assert cidfile_path.exists()
+    assert cidfile_path.is_file()
+    assert cidfile_path.read_text() == container.id
+
+    assert result == mock_metadata
+
+
+async def test_repair(
+    coresys: CoreSys, caplog: pytest.LogCaptureFixture, container: DockerContainer
+):
+    """Test repair API."""
+    coresys.docker.docker.networks.get.side_effect = [
+        ovyon := MagicMock(spec=DockerNetwork),
+        host := MagicMock(spec=DockerNetwork),
+    ]
+    ovyon.show.return_value = {
+        "Containers": {
+            "good": {"Name": "good"},
+            "corrupt": {"Name": "corrupt"},
+            "fail": {"Name": "fail"},
+        }
+    }
+    host.show.return_value = {"Containers": {}}
+    coresys.docker.containers.get.side_effect = [
+        container,
+        aiodocker.DockerError(HTTPStatus.NOT_FOUND, {"message": "corrupt"}),
+        aiodocker.DockerError(HTTPStatus.INTERNAL_SERVER_ERROR, {"message": "fail"}),
+    ]
+
+    await coresys.docker.repair()
+
+    coresys.docker.docker.containers.prune.assert_called_once()
+    coresys.docker.docker.images.prune.assert_called_once_with(
+        filters={"dangling": "false"}
+    )
+    coresys.docker.docker.images.prune_builds.assert_called_once()
+    coresys.docker.docker.volumes.prune.assert_called_once()
+    coresys.docker.docker.networks.prune.assert_called_once()
+    ovyon.disconnect.assert_called_once_with({"Container": "corrupt", "Force": True})
+    host.disconnect.assert_not_called()
+    assert "Docker fatal error on container fail on ovyon" in caplog.text
+
+
+async def test_repair_failures(coresys: CoreSys, caplog: pytest.LogCaptureFixture):
+    """Test repair proceeds best it can through failures."""
+    fail_err = aiodocker.DockerError(
+        HTTPStatus.INTERNAL_SERVER_ERROR, {"message": "fail"}
+    )
+    coresys.docker.docker.containers.prune.side_effect = fail_err
+    coresys.docker.docker.images.prune.side_effect = fail_err
+    coresys.docker.docker.images.prune_builds.side_effect = fail_err
+    coresys.docker.docker.volumes.prune.side_effect = fail_err
+    coresys.docker.docker.networks.prune.side_effect = fail_err
+    coresys.docker.docker.networks.get.side_effect = missing_err = (
+        aiodocker.DockerError(HTTPStatus.NOT_FOUND, {"message": "missing"})
+    )
+
+    await coresys.docker.repair()
+
+    assert f"Error for containers prune: {fail_err!s}" in caplog.text
+    assert f"Error for images prune: {fail_err!s}" in caplog.text
+    assert f"Error for builds prune: {fail_err!s}" in caplog.text
+    assert f"Error for volumes prune: {fail_err!s}" in caplog.text
+    assert f"Error for networks prune: {fail_err!s}" in caplog.text
+    assert f"Error for networks ovyon prune: {missing_err!s}" in caplog.text
+    assert f"Error for networks host prune: {missing_err!s}" in caplog.text
+
+
+@pytest.mark.parametrize("log_starter", [("Loaded image ID"), ("Loaded image")])
+async def test_import_image(coresys: CoreSys, tmp_path: Path, log_starter: str):
+    """Test importing an image into docker."""
+    (test_tar := tmp_path / "test.tar").touch()
+    coresys.docker.images.import_image = AsyncMock(
+        return_value=[{"stream": f"{log_starter}: imported"}]
+    )
+    coresys.docker.images.inspect.return_value = {"Id": "imported"}
+
+    image = await coresys.docker.import_image(test_tar)
+
+    assert image["Id"] == "imported"
+    coresys.docker.images.inspect.assert_called_once_with("imported")
+
+
+async def test_import_image_error(coresys: CoreSys, tmp_path: Path):
+    """Test failure importing an image into docker."""
+    (test_tar := tmp_path / "test.tar").touch()
+    coresys.docker.images.import_image = AsyncMock(
+        return_value=[{"errorDetail": {"message": "fail"}}]
+    )
+
+    with pytest.raises(DockerError, match="Can't import image from tar: fail"):
+        await coresys.docker.import_image(test_tar)
+
+    coresys.docker.images.inspect.assert_not_called()
+
+
+async def test_import_multiple_images_in_tar(
+    coresys: CoreSys, tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """Test importing an image into docker."""
+    (test_tar := tmp_path / "test.tar").touch()
+    coresys.docker.images.import_image = AsyncMock(
+        return_value=[
+            {"stream": "Loaded image: imported-1"},
+            {"stream": "Loaded image: imported-2"},
+        ]
+    )
+
+    assert await coresys.docker.import_image(test_tar) is None
+
+    assert "Unexpected image count 2 while importing image from tar" in caplog.text
+    coresys.docker.images.inspect.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("rt_file_exists", "rt_env", "rt_supported"),
+    [(False, "1", False), (True, "0", False), (True, "1", True)],
+)
+async def test_info(
+    monkeypatch: pytest.MonkeyPatch,
+    docker: DockerAPI,
+    rt_file_exists: bool,
+    rt_env: str,
+    rt_supported: bool,
+):
+    """Test docker system info."""
+    docker.docker.system.info.return_value = {
+        "ServerVersion": "2.0.0",
+        "Driver": "example",
+        "LoggingDriver": "example",
+        "CgroupVersion": "2",
+    }
+    monkeypatch.setenv(ENV_SUPERVISOR_CPU_RT, rt_env)
+    with patch("supervisor.docker.manager.Path.exists", return_value=rt_file_exists):
+        await docker.post_init()
+    assert docker.info.version == AwesomeVersion("2.0.0")
+    assert docker.info.storage == "example"
+    assert docker.info.logging == "example"
+    assert docker.info.cgroup == "2"
+    assert docker.info.support_cpu_realtime is rt_supported
+
+
+@pytest.mark.parametrize(
+    "error_message",
+    [
+        "toomanyrequests: retry-after: 1.265943ms, allowed: 44000/minute",
+        "error pulling image configuration: download failed after attempts=1: "
+        "toomanyrequests: retry-after: 358.998Âµs, allowed: 44000/minute",
+    ],
+)
+def test_pull_log_entry_exception_detects_rate_limit(error_message: str):
+    """Test PullLogEntry detects toomanyrequests in stream errors as rate limit.
+
+    The streaming pull protocol does not preserve HTTP status codes - rate
+    limit errors only surface as text. Cover both the bare and wrapped forms
+    seen in production Sentry data.
+    """
+    entry = PullLogEntry(job_id="x", error=error_message)
+    assert isinstance(entry.exception, DockerRegistryRateLimitExceeded)
+
+
+def test_pull_log_entry_exception_no_space_left():
+    """Test PullLogEntry returns DockerNoSpaceOnDevice for disk-full errors."""
+    entry = PullLogEntry(
+        job_id="x", error="failed to register layer: no space left on device"
+    )
+    assert isinstance(entry.exception, DockerNoSpaceOnDevice)
+
+
+def test_pull_log_entry_exception_generic_error():
+    """Test PullLogEntry returns plain DockerError for other errors."""
+    entry = PullLogEntry(job_id="x", error="something else broke")
+    err = entry.exception
+    assert isinstance(err, DockerError)
+    assert not isinstance(err, DockerRegistryRateLimitExceeded)
+    assert not isinstance(err, DockerNoSpaceOnDevice)

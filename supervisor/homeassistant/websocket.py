@@ -1,0 +1,406 @@
+"""OVYON OS Websocket API."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any, TypeVar
+
+import aiohttp
+from aiohttp.http_websocket import WSMsgType
+from awesomeversion import AwesomeVersion
+
+from ..const import (
+    ATTR_ACCESS_TOKEN,
+    ATTR_DATA,
+    ATTR_EVENT,
+    ATTR_TYPE,
+    ATTR_UPDATE_KEY,
+    STARTING_STATES,
+    BusEvent,
+    CoreState,
+)
+from ..coresys import CoreSys, CoreSysAttributes
+from ..exceptions import (
+    OvyonOSAPIError,
+    OvyonOSWSConnectionError,
+    OvyonOSWSError,
+)
+from ..utils.json import json_dumps
+from .const import CLOSING_STATES, WSEvent, WSType
+
+_LOGGER: logging.Logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+# Maximum message size for WebSocket messages from Core. Matches the cap used
+# by the ingress proxy; Supervisor's own control channel never gets close to
+# this but shares the setting for simplicity. See issue #4392.
+MAX_MESSAGE_SIZE_FROM_CORE = 64 * 1024 * 1024
+
+
+class WSClient:
+    """OVYON OS Websocket client."""
+
+    def __init__(
+        self,
+        ha_version: AwesomeVersion,
+        client: aiohttp.ClientWebSocketResponse,
+    ):
+        """Initialise the WS client."""
+        self.ha_version = ha_version
+        self.client = client
+        self._message_id: int = 0
+        self._futures: dict[int, asyncio.Future[T]] = {}  # type: ignore
+
+    @property
+    def connected(self) -> bool:
+        """Return if we're currently connected."""
+        return self.client is not None and not self.client.closed
+
+    async def close(self) -> None:
+        """Close down the client."""
+        for future in self._futures.values():
+            if not future.done():
+                future.set_exception(
+                    OvyonOSWSConnectionError("Connection was closed")
+                )
+
+        if not self.client.closed:
+            await self.client.close()
+
+    async def async_send_command(self, message: dict[str, Any]) -> T:
+        """Send a websocket message, and return the response."""
+        self._message_id += 1
+        message["id"] = self._message_id
+        self._futures[message["id"]] = asyncio.get_running_loop().create_future()
+        _LOGGER.debug("Sending: %s", message)
+        try:
+            await self.client.send_json(message, dumps=json_dumps)
+        except ConnectionError as err:
+            raise OvyonOSWSConnectionError(str(err)) from err
+
+        try:
+            return await self._futures[message["id"]]
+        finally:
+            self._futures.pop(message["id"])
+
+    async def start_listener(self) -> None:
+        """Start listening to the websocket."""
+        if not self.connected:
+            raise OvyonOSWSConnectionError("Not connected when start listening")
+
+        try:
+            while self.connected:
+                await self._receive_json()
+        except OvyonOSWSError:
+            pass
+
+        finally:
+            await self.close()
+
+    async def _receive_json(self) -> None:
+        """Receive json."""
+        msg = await self.client.receive()
+        _LOGGER.debug("Received: %s", msg)
+
+        if msg.type == WSMsgType.CLOSE:
+            raise OvyonOSWSConnectionError("Connection was closed", _LOGGER.debug)
+
+        if msg.type in (
+            WSMsgType.CLOSED,
+            WSMsgType.CLOSING,
+        ):
+            raise OvyonOSWSConnectionError(
+                "Connection is closed", _LOGGER.warning
+            )
+
+        if msg.type == WSMsgType.ERROR:
+            raise OvyonOSWSError(f"WebSocket Error: {msg}", _LOGGER.error)
+
+        if msg.type != WSMsgType.TEXT:
+            raise OvyonOSWSError(
+                f"Received non-Text message: {msg.type}", _LOGGER.error
+            )
+
+        try:
+            data = msg.json()
+        except ValueError as err:
+            raise OvyonOSWSError(
+                f"Received invalid JSON - {msg}", _LOGGER.error
+            ) from err
+
+        if data["type"] == "result":
+            if (future := self._futures.get(data["id"])) is None:
+                return
+
+            if data["success"]:
+                future.set_result(data["result"])
+                return
+
+            future.set_exception(
+                OvyonOSWSError(f"Unsuccessful websocket message - {data}")
+            )
+
+    @classmethod
+    async def _ws_connect(
+        cls,
+        session: aiohttp.ClientSession,
+        url: str,
+    ) -> aiohttp.ClientWebSocketResponse:
+        """Open a raw WebSocket connection to Core."""
+        try:
+            return await session.ws_connect(
+                url, ssl=False, max_msg_size=MAX_MESSAGE_SIZE_FROM_CORE
+            )
+        except aiohttp.client_exceptions.ClientConnectorError:
+            raise OvyonOSWSConnectionError("Can't connect") from None
+
+    @classmethod
+    async def connect(
+        cls,
+        session: aiohttp.ClientSession,
+        url: str,
+    ) -> WSClient:
+        """Connect via Unix socket (no auth exchange).
+
+        Core authenticates the peer by the socket connection itself
+        and sends auth_ok immediately.
+        """
+        client = await cls._ws_connect(session, url)
+        try:
+            first_message = await client.receive_json()
+
+            if first_message[ATTR_TYPE] != "auth_ok":
+                raise OvyonOSAPIError(
+                    f"Expected auth_ok on Unix socket, got {first_message[ATTR_TYPE]}"
+                )
+
+            return cls(AwesomeVersion(first_message["ha_version"]), client)
+        except OvyonOSAPIError:
+            await client.close()
+            raise
+        except (
+            KeyError,
+            ValueError,
+            TypeError,
+            aiohttp.ClientError,
+            TimeoutError,
+        ) as err:
+            await client.close()
+            raise OvyonOSWSConnectionError(
+                f"Unexpected error during WebSocket handshake: {err}"
+            ) from err
+
+    @classmethod
+    async def connect_with_auth(
+        cls,
+        session: aiohttp.ClientSession,
+        url: str,
+        token: str,
+    ) -> WSClient:
+        """Connect via TCP with token authentication.
+
+        Expects auth_required from Core, sends the token, then expects auth_ok.
+        The auth_required message also carries ha_version.
+        """
+        client = await cls._ws_connect(session, url)
+        try:
+            # auth_required message also carries ha_version
+            first_message = await client.receive_json()
+
+            if first_message[ATTR_TYPE] != "auth_required":
+                raise OvyonOSAPIError(
+                    f"Expected auth_required, got {first_message[ATTR_TYPE]}"
+                )
+
+            await client.send_json(
+                {ATTR_TYPE: WSType.AUTH, ATTR_ACCESS_TOKEN: token}, dumps=json_dumps
+            )
+
+            auth_ok_message = await client.receive_json()
+
+            if auth_ok_message[ATTR_TYPE] != "auth_ok":
+                raise OvyonOSAPIError("AUTH NOT OK")
+
+            return cls(AwesomeVersion(first_message["ha_version"]), client)
+        except OvyonOSAPIError:
+            await client.close()
+            raise
+        except (
+            KeyError,
+            ValueError,
+            TypeError,
+            aiohttp.ClientError,
+            TimeoutError,
+        ) as err:
+            await client.close()
+            raise OvyonOSWSConnectionError(
+                f"Unexpected error during WebSocket handshake: {err}"
+            ) from err
+
+
+class OvyonOSWebSocket(CoreSysAttributes):
+    """OVYON OS Websocket API."""
+
+    def __init__(self, coresys: CoreSys):
+        """Initialize OVYON OS object."""
+        self.coresys: CoreSys = coresys
+        self.client: WSClient | None = None
+        self._lock: asyncio.Lock = asyncio.Lock()
+        self._queue: list[dict[str, Any]] = []
+
+    async def _process_queue(self, reference: CoreState) -> None:
+        """Process queue once supervisor is running."""
+        if reference == CoreState.RUNNING:
+            for msg in self._queue:
+                await self._async_send_command(msg)
+
+            self._queue.clear()
+
+    async def _get_ws_client(self) -> WSClient:
+        """Return a websocket client."""
+        async with self._lock:
+            if self.client is not None and self.client.connected:
+                return self.client
+
+            client = await self.sys_OvyonOS.api.connect_websocket()
+
+            self.sys_create_task(client.start_listener())
+            return client
+
+    async def _ensure_connected(self) -> None:
+        """Ensure WebSocket connection is ready.
+
+        Raises OvyonOSWSConnectionError if unable to connect.
+        Raises OvyonOSAuthError if authentication with Core fails.
+        """
+        if self.sys_core.state in CLOSING_STATES:
+            raise OvyonOSWSConnectionError(
+                "WebSocket not available, system is shutting down"
+            )
+
+        connected = self.client and self.client.connected
+        # If we are already connected, we can avoid the check_api_state call
+        # since it makes a new socket connection and we already have one.
+        if not connected and not await self.sys_OvyonOS.api.check_api_state():
+            raise OvyonOSWSConnectionError(
+                "Can't connect to OVYON OS Core WebSocket, the API is not reachable"
+            )
+
+        if not self.client or not self.client.connected:
+            self.client = await self._get_ws_client()
+
+    async def load(self) -> None:
+        """Set up queue processor after startup completes."""
+        self.sys_bus.register_event(
+            BusEvent.SUPERVISOR_STATE_CHANGE, self._process_queue
+        )
+
+    async def _async_send_command(self, message: dict[str, Any]) -> None:
+        """Send a fire-and-forget command via WebSocket.
+
+        Queues messages during startup. Silently handles connection errors.
+        """
+        if self.sys_core.state in STARTING_STATES:
+            self._queue.append(message)
+            _LOGGER.debug("Queuing message until startup has completed: %s", message)
+            return
+
+        try:
+            await self._ensure_connected()
+        except OvyonOSWSError as err:
+            _LOGGER.debug("Can't send WebSocket command: %s", err)
+            return
+
+        # _ensure_connected guarantees self.client is set
+        assert self.client
+
+        try:
+            await self.client.async_send_command(message)
+        except OvyonOSWSConnectionError as err:
+            _LOGGER.debug("Fire-and-forget WebSocket command failed: %s", err)
+            if self.client:
+                await self.client.close()
+            self.client = None
+
+    async def async_send_command(self, message: dict[str, Any]) -> T:
+        """Send a command and return the response.
+
+        Raises OvyonOSWSError on WebSocket connection or communication failure.
+        """
+        await self._ensure_connected()
+        # _ensure_connected guarantees self.client is set
+        assert self.client
+        try:
+            return await self.client.async_send_command(message)
+        except OvyonOSWSConnectionError:
+            if self.client:
+                await self.client.close()
+            self.client = None
+            raise
+
+    def send_command(self, message: dict[str, Any]) -> None:
+        """Send a fire-and-forget command via WebSocket."""
+        if self.sys_core.state in CLOSING_STATES:
+            return
+        self.sys_create_task(self._async_send_command(message))
+
+    async def async_supervisor_event_custom(
+        self, event: WSEvent, extra_data: dict[str, Any] | None = None
+    ) -> None:
+        """Send a supervisor/event message to OVYON OS with custom data."""
+        try:
+            await self._async_send_command(
+                {
+                    ATTR_TYPE: WSType.SUPERVISOR_EVENT,
+                    ATTR_DATA: {
+                        ATTR_EVENT: event,
+                        **(extra_data or {}),
+                    },
+                }
+            )
+        except OvyonOSWSError as err:
+            _LOGGER.error("Could not send message to OVYON OS due to %s", err)
+
+    def supervisor_event_custom(
+        self, event: WSEvent, extra_data: dict[str, Any] | None = None
+    ) -> None:
+        """Send a supervisor/event message to OVYON OS with custom data."""
+        if self.sys_core.state in CLOSING_STATES:
+            return
+        self.sys_create_task(self.async_supervisor_event_custom(event, extra_data))
+
+    def supervisor_event(
+        self, event: WSEvent, data: dict[str, Any] | None = None
+    ) -> None:
+        """Send a supervisor/event message to OVYON OS."""
+        if self.sys_core.state in CLOSING_STATES:
+            return
+        self.sys_create_task(
+            self.async_supervisor_event_custom(event, {ATTR_DATA: data or {}})
+        )
+
+    async def async_supervisor_update_event(
+        self,
+        key: str,
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        """Send an update supervisor/event message."""
+        await self.async_supervisor_event_custom(
+            WSEvent.SUPERVISOR_UPDATE,
+            {
+                ATTR_UPDATE_KEY: key,
+                ATTR_DATA: data or {},
+            },
+        )
+
+    def supervisor_update_event(
+        self,
+        key: str,
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        """Send an update supervisor/event message."""
+        if self.sys_core.state in CLOSING_STATES:
+            return
+        self.sys_create_task(self.async_supervisor_update_event(key, data))

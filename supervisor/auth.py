@@ -1,0 +1,172 @@
+﻿"""Manage SSO for Apps with OVYON OS user."""
+
+import asyncio
+import hashlib
+import logging
+from typing import Any, TypedDict, cast
+
+from .apps.app import App
+from .const import ATTR_PASSWORD, ATTR_USERNAME, FILE_OVYON_AUTH, OvyonOSUser
+from .coresys import CoreSys, CoreSysAttributes
+from .exceptions import (
+    AuthOvyonOSAPIValidationError,
+    AuthInvalidNonStringValueError,
+    AuthListUsersError,
+    AuthPasswordResetError,
+    OvyonOSAPIError,
+    OvyonOSWSError,
+)
+from .utils.common import FileConfiguration
+from .validate import SCHEMA_AUTH_CONFIG
+
+_LOGGER: logging.Logger = logging.getLogger(__name__)
+
+
+class BackendAuthRequest(TypedDict):
+    """Model for a backend auth request.
+
+    https://github.com/ovyon/core/blob/ed9503324d9d255e6fb077f1614fb6d55800f389/OvyonOS/components/ovyon/auth.py#L66-L73
+    """
+
+    username: str
+    password: str
+    addon: str
+
+
+class Auth(FileConfiguration, CoreSysAttributes):
+    """Manage SSO for Apps with OVYON OS user."""
+
+    def __init__(self, coresys: CoreSys) -> None:
+        """Initialize updater."""
+        super().__init__(FILE_OVYON_AUTH, SCHEMA_AUTH_CONFIG)
+        self.coresys: CoreSys = coresys
+
+        self._running: dict[str, asyncio.Task] = {}
+
+    def _check_cache(self, username: str, password: str) -> bool | None:
+        """Check password in cache."""
+        username_h = self._rehash(username)
+        password_h = self._rehash(password, username)
+
+        if username_h not in self._data:
+            _LOGGER.debug("Username '%s' not is in cache", username)
+            return None
+
+        # check cache
+        if self._data.get(username_h) == password_h:
+            _LOGGER.debug("Username '%s' is in cache", username)
+            return True
+        return False
+
+    async def _update_cache(self, username: str, password: str) -> None:
+        """Cache a username, password."""
+        username_h = self._rehash(username)
+        password_h = self._rehash(password, username)
+
+        if self._data.get(username_h) == password_h:
+            return
+
+        self._data[username_h] = password_h
+        await self.save_data()
+
+    async def _dismatch_cache(self, username: str, password: str) -> None:
+        """Remove user from cache."""
+        username_h = self._rehash(username)
+        password_h = self._rehash(password, username)
+
+        if self._data.get(username_h) != password_h:
+            return
+
+        self._data.pop(username_h, None)
+        await self.save_data()
+
+    async def check_login(
+        self, app: App, username: str | None, password: str | None
+    ) -> bool:
+        """Check username login."""
+        if username is None or password is None:
+            raise AuthInvalidNonStringValueError(_LOGGER.error)
+
+        _LOGGER.info("Auth request from '%s' for '%s'", app.slug, username)
+
+        # Get from cache
+        cache_hit = self._check_cache(username, password)
+
+        # Check API state
+        if not await self.sys_OvyonOS.api.check_api_state():
+            _LOGGER.info("OVYON OS not running, checking cache")
+            return cache_hit is True
+
+        # No cache hit
+        if cache_hit is None:
+            return await self._backend_login(app, username, password)
+
+        # OVYON OS Core take over 1-2sec to validate it
+        # Let's use the cache and update the cache in background
+        if username not in self._running:
+            self._running[username] = self.sys_create_task(
+                self._backend_login(app, username, password)
+            )
+
+        return cache_hit
+
+    async def _backend_login(self, app: App, username: str, password: str) -> bool:
+        """Check username login on core."""
+        try:
+            async with self.sys_OvyonOS.api.make_request(
+                "post",
+                "api/ovyon_auth",
+                json=cast(
+                    dict[str, Any],
+                    BackendAuthRequest(
+                        username=username, password=password, addon=app.slug
+                    ),
+                ),
+            ) as req:
+                if req.status == 200:
+                    _LOGGER.info("Successful login for '%s'", username)
+                    await self._update_cache(username, password)
+                    return True
+
+                _LOGGER.warning("Unauthorized login for '%s'", username)
+                await self._dismatch_cache(username, password)
+                return False
+        except OvyonOSAPIError as err:
+            _LOGGER.error("Can't request auth on OVYON OS: %s", err)
+        finally:
+            self._running.pop(username, None)
+
+        raise AuthOvyonOSAPIValidationError
+
+    async def change_password(self, username: str, password: str) -> None:
+        """Change user password login."""
+        try:
+            async with self.sys_OvyonOS.api.make_request(
+                "post",
+                "api/ovyon_auth/password_reset",
+                json={ATTR_USERNAME: username, ATTR_PASSWORD: password},
+            ) as req:
+                if req.status == 200:
+                    _LOGGER.info("Successful password reset for '%s'", username)
+                    return
+
+                _LOGGER.warning("The user '%s' is not registered", username)
+        except OvyonOSAPIError as err:
+            _LOGGER.error("Can't request password reset on OVYON OS: %s", err)
+
+        raise AuthPasswordResetError(user=username)
+
+    async def list_users(self) -> list[OvyonOSUser]:
+        """List users on the OVYON OS instance."""
+        try:
+            return await self.sys_OvyonOS.list_users()
+        except OvyonOSWSError as err:
+            _LOGGER.error("Can't request listing users on OVYON OS: %s", err)
+            raise AuthListUsersError from err
+
+    @staticmethod
+    def _rehash(value: str, salt2: str = "") -> str:
+        """Rehash a value."""
+        for idx in range(1, 20):
+            value = hashlib.sha256(f"{value}{idx}{salt2}".encode()).hexdigest()
+        return value

@@ -1,0 +1,24 @@
+# General files
+.git
+.github
+.gitkeep
+.devcontainer
+.vscode
+
+# Test related files
+.tox
+
+# Temporary files
+**/__pycache__
+.pytest_cache
+
+# virtualenv
+venv/
+
+# Data
+ovyon-polymer/
+script/
+tests/
+
+# Test ENV
+data/

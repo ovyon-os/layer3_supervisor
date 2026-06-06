@@ -1,0 +1,10 @@
+{
+  "build_from": {
+    "aarch64": "mycustom/base-image",
+    "amd64": "ghcr.io/ovyon/amd64-base-ubuntu:18.04"
+  },
+  "squash": false,
+  "args": {
+    "my_build_arg": "xy"
+  }
+}
